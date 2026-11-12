@@ -1827,8 +1827,31 @@ def rd_clump(nout,**kwargs):
     # - - - - - - - -
 
     # m200c
-    omega_mz = info.omega_m * info.aexp**(-3) / (info.omega_m * info.aexp**(-3) + info.omega_l)
-    d200c = 200 / omega_mz  # 200 times the critical density
+    # ==========================================================================
+    # CAUTION: TEMPORARY FIX FOR MINI-RAMSES RUNS ONLY. DO NOT COPY TO ramses.py.
+    #
+    # The mini-ramses Fortran (clump/output_clump.f90, halo_mass_def) finds
+    # r200c with d200c = 200 / omega_m, where omega_m is the z=0 value. It then
+    # sets c200c from the measured vmax / v200c with that same d200c. To
+    # reconstruct m200c, v200c and vmax consistently from the catalogue, this
+    # reader must use the same d200c.
+    #
+    # The physically correct choice is 200 / omega_m(a), shown commented out
+    # below, and ramses2 (ramses.py) already uses it. Using omega_m(a) on
+    # mini-ramses catalogues makes m200c too small by (omega_m + omega_l a^3),
+    # which is 0.40x at a=0.5. It also makes v200c and vmax too small by the
+    # square root of that factor. These errors bias mpeak and vpeak in
+    # mk_tracks.py against objects that peaked early, such as satellites and
+    # orphans.
+    #
+    # Consequence: at a < 1, m200c and r200c here are NOT 200 x critical at
+    # that redshift. They are 200 / omega_m(z=0) x the comoving mean density.
+    # vmax is still the measured value. Revert to omega_m(a) once these runs
+    # are replaced by ramses2 runs.
+    # ==========================================================================
+    # omega_mz = info.omega_m * info.aexp**(-3) / (info.omega_m * info.aexp**(-3) + info.omega_l)
+    # d200c = 200 / omega_mz  # 200 times the critical density (correct, ramses2)
+    d200c = 200 / info.omega_m  # TEMPORARY: matches the mini-ramses Fortran
 
     cat.m200c = (4 * np.pi / 3) * cat.r200c**3 * d200c # (x rho_m = 1.0 in code units)
     cat.v200c = np.sqrt(info.G * cat.m200c / cat.r200c) # in code units

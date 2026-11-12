@@ -30,7 +30,8 @@ np.random.seed(42)
 
 # Tracks returned by mk_track when `fields` is not given
 DEFAULT_FIELDS = ('aexp', 'vmax', 'mass', 'm200c', 'x', 'y', 'z', 'peak_id',
-                  'mpeak', 'vpeak', 'pop', 'birth_id', 'tracking_id', 'merging_id')
+                  'm200c_peak', 'vmax_peak', 'mass_peak', 'pop', 'birth_id',
+                  'tracking_id', 'merging_id')
 
 # Per-snapshot scalars read from Info, the same for every tracked object
 INFO_FIELDS = ('aexp', 'texp')
@@ -46,6 +47,9 @@ PART_FIELDS = {
     'birth_id': lambda t: t.birth_id,
     'tracking_id': lambda t: t.tracking_id,
     'merging_id': lambda t: t.merging_id,
+    # Halo patch the tracer particle sits in (from peak_tree), also set for
+    # orphans; 0 when the particle is outside every patch
+    'halo_id': lambda t: t.halo_id,
 }
 
 # Read from the clump catalog, only for matched, non-orphan, non-merged objects
@@ -55,14 +59,20 @@ CLUMP_FIELDS = ('vmax', 'mass', 'm200c', 'r200c', 'c200c', 'rmax', 'mpatch')
 SPECIAL_FIELDS = ('peak_id', 'pop')
 
 # Running peaks computed in mk_track: {output field: field it is the peak of}
-DERIVED_FIELDS = {'mpeak': 'm200c', 'vpeak': 'vmax'}
+DERIVED_FIELDS = {'m200c_peak': 'm200c', 'vmax_peak': 'vmax', 'mass_peak': 'mass'}
 
 # Tracks flag_orphans and flag_merged need to build pop
 POP_INPUTS = ('tracking_id', 'merging_id', 'aexp')
 
+# Built in mk_track from vmax_peak by abundance matching at each snapshot
+SHAM_FIELDS = ('above_thresh',)
+
 # ALL FIELDS: this represents every available field constructed from the clump catalogues
 ALL_FIELDS = (INFO_FIELDS + tuple(PART_FIELDS) + CLUMP_FIELDS + SPECIAL_FIELDS
-              + tuple(DERIVED_FIELDS))
+              + tuple(DERIVED_FIELDS) + SHAM_FIELDS)
+
+# Megaparsec in cm, used to get the comoving box size in Mpc/h
+MPC_CM = 3.0856775814913673e24
 
 
 # =============================================================================
@@ -234,6 +244,52 @@ def flag_merged(pop, merging_id, aexp):
     pop[merged_before & merged_later & (aexp > 0)] = np.nan
 
 
+def flag_above_thresh(vmax_peak, merging_id, aexp, n_keep, verbose=True):
+    """
+    Flag the n_keep tracks with the largest vmax_peak at each snapshot.
+
+    Parameters
+    ----------
+    vmax_peak : ndarray, shape (ngal, nsnap)
+        Running peak vmax [physical km/s]
+    merging_id : ndarray, shape (ngal, nsnap)
+        birth_id of the merge target (0 if not merged)
+    aexp : ndarray, shape (ngal, nsnap)
+        Expansion factor (0 where the track does not exist)
+    n_keep : int
+        Number of objects above the number density threshold
+        (nthresh * L_box**3)
+    verbose : bool, optional
+        Warn at snapshots with fewer candidates than n_keep (default: True)
+
+    Returns
+    -------
+    ndarray of int8, shape (ngal, nsnap)
+        1 where the track is among the top n_keep in vmax_peak, else 0
+    """
+    # Merged tracks are gone, so drop them from the ranking (same mask as flag_merged).
+    # Centrals, satellites and orphans (frozen vmax_peak) all stay in.
+    merged = merging_id != 0
+    merged_before = np.logical_or.accumulate(merged, axis=1)
+    merged_later = np.logical_or.accumulate(merged[:, ::-1], axis=1)[:, ::-1]
+    candidate = (aexp > 0) & (vmax_peak > 0) & ~(merged_before & merged_later)
+
+    above = np.zeros(vmax_peak.shape, dtype=np.int8)
+    for j in range(vmax_peak.shape[1]):
+        # Rank this snapshot's candidates by vmax_peak, largest first
+        icand = np.where(candidate[:, j])[0]
+        if icand.size == 0:
+            continue
+        if verbose and icand.size < n_keep:
+            print(f"Warning: snapshot {j + 1} has {icand.size} candidates < {n_keep}; flagging all")
+        order = np.argsort(vmax_peak[icand, j])[::-1]
+
+        # Flag the top n_keep candidates
+        above[icand[order[:n_keep]], j] = 1
+
+    return above
+
+
 def resolve_fields(fields):
     """
     Work out which per-snapshot fields must be read to build `fields`.
@@ -266,6 +322,9 @@ def resolve_fields(fields):
             needed = (DERIVED_FIELDS[f], 'm200c', 'aexp')
         elif f == 'pop':
             needed = ('pop',) + POP_INPUTS
+        elif f == 'above_thresh':
+            # Needs vmax_peak (and its inputs) plus merging_id for the merged mask
+            needed = ('vmax', 'm200c', 'aexp', 'merging_id')
         else:
             needed = (f,)
         raw_fields.extend(n for n in needed if n not in raw_fields)
@@ -371,6 +430,15 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
         elif f in CLUMP_FIELDS:
             snap[f][:ntrack][live] = getattr(cc, f)[ipeak[live]]
 
+    # Convert vmax from code units to physical km/s. The code velocity unit
+    # scales as 1/aexp (unit_l ~ aexp, unit_t ~ aexp^2), so code-unit vmax from
+    # different snapshots cannot be compared. mk_track takes the running peak
+    # of vmax (vmax_peak) across snapshots, so the conversion must happen here,
+    # with this snapshot's unit_v. unit_v is in cm/s with or without units=True.
+    if 'vmax' in snap:
+        unit_v = getattr(info.unit_v, 'value', info.unit_v)
+        snap['vmax'] *= unit_v / 1e5
+
     if 'peak_id' in snap:
         snap['peak_id'][:ntrack][live] = peak_id[live]
 
@@ -411,12 +479,15 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
     sigma : float, optional
         Lognormal scatter to apply to Vmax (default: 0.0)
     window_size : int, optional
-        Trailing window size for mpeak and vpeak (default: 3)
+        Trailing window size for m200c_peak, vmax_peak and mass_peak (default: 3)
     min_part : int, optional
         Drop tracks whose mass never exceeds min_part particle masses in any
         snapshot (default: 200). Use min_part=0 to keep every ever-resolved track.
     verbose : bool, optional
         Print diagnostic information (default: True)
+    nthresh : float, optional
+        Comoving number density cut [h^3/Mpc^3] for `above_thresh`. Required
+        when `above_thresh` is in `fields` (default: None)
 
     Returns
     -------
@@ -431,20 +502,26 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
         - r200c : Radius enclosing 200 times the critical density
         - c200c : Concentration parameter
         - rmax : Radius of maximum circular velocity
-        - vmax : Maximum circular velocity
+        - vmax : Maximum circular velocity [physical km/s]
         - mass : Halo mass (smoothed if bins > 2)
         - mpatch : Patch mass
         - m200c : Mass enclosed by r200c
         - x, y, z : Cartesian positions
-        - vx, vy, vz : Cartesian velocities
+        - vx, vy, vz : Cartesian velocities [code units]
         - peak_id : Associated peak ID
         - pop : Population type (1=central, 2=satellite, -1=permanent orphan,
           0=no matched clump, nan=merged)
         - birth_id : ID of the tracked object
         - tracking_id : Tracking ID (0 if orphan)
         - merging_id : birth_id of the merge target (0 if not merged)
-        - mpeak : Peak smoothed m200c reached up to each output
-        - vpeak : Peak smoothed vmax reached up to each output
+        - halo_id : Halo patch ID of the tracer particle, defined for orphans
+          too (0 if outside every patch)
+        - m200c_peak : Peak smoothed m200c reached up to each output
+        - vmax_peak : Peak smoothed vmax reached up to each output [physical km/s]
+        - mass_peak : Peak smoothed bound mass reached up to each output
+        - above_thresh : 1 if the track is among the nthresh * L_box**3
+          non-merged tracks with the largest vmax_peak at that output, else 0
+          (int8)
 
     Examples
     --------
@@ -469,6 +546,10 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
     n_cores = kwargs.get("n_cores", cpu_count() - 1)
     nsmooth_in = kwargs.get("bins", 1)
     min_part = kwargs.get("min_part", 200)
+    nthresh = kwargs.get("nthresh", None)
+
+    if 'above_thresh' in fields and nthresh is None:
+        raise ValueError("above_thresh needs nthresh (comoving number density in h^3/Mpc^3)")
 
     # Read initial snapshot to determine number of tracks
     info = ram.rd_info(snapshot, **kwargs)
@@ -483,7 +564,7 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
         print(f"Applying mass smoothing with window size: {nsmooth_in}")
         print(f"Applying scatter to vmax with sigma: {sigma}")
         # print(f"Mass max flag is set to: {mpeak_flag}")
-        print(f"Finding maximum m200c and vmax history with window size: {window_size}")
+        print(f"Finding maximum m200c, vmax and mass history with window size: {window_size}")
 
     # Print diagnostics
     if verbose:
@@ -584,10 +665,12 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
     # -------------------------------------------------------------------------
     # Compute maximum mass histories
     # -------------------------------------------------------------------------
-    peak_fields = [f for f in fields if f in DERIVED_FIELDS]
+    # vmax_peak is also needed when only above_thresh is requested
+    peak_fields = [f for f in DERIVED_FIELDS
+                   if f in fields or (f == 'vmax_peak' and 'above_thresh' in fields)]
 
     if peak_fields:
-        if verbose: print("\nComputing maximum m200c and vmax histories...")
+        if verbose: print("\nComputing maximum m200c, vmax and mass histories...")
 
         for f in peak_fields:
             tracks[f] = np.zeros((ngal, snapshot))
@@ -601,6 +684,25 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
                 for f in peak_fields:
                     source = tracks[DERIVED_FIELDS[f]][i]
                     tracks[f][i, ind[0]:] = compute_running_peak(source[ind], window_size)[fill]
+
+    # -------------------------------------------------------------------------
+    # Flag tracks above the nthresh cut in cumulative vmax_peak number density
+    # -------------------------------------------------------------------------
+    if 'above_thresh' in fields:
+        # Comoving box size in Mpc/h (unit_l is physical, so divide by aexp)
+        unit_l = getattr(info.unit_l, 'value', info.unit_l)
+        boxlen = getattr(info.boxlen, 'value', info.boxlen)
+        if hasattr(info.boxlen, 'value'):
+            boxlen = boxlen / unit_l  # units=True stores boxlen already in cm
+        l_box = boxlen * unit_l / info.aexp / MPC_CM * info.h
+        n_keep = int(round(nthresh * l_box**3))
+
+        if verbose:
+            print(f"\nFlagging top {n_keep} tracks per snapshot "
+                  f"(nthresh={nthresh} h^3/Mpc^3, L_box={l_box:.1f} Mpc/h)")
+
+        tracks['above_thresh'] = flag_above_thresh(
+            tracks['vmax_peak'], tracks['merging_id'], tracks['aexp'], n_keep, verbose)
 
     # -------------------------------------------------------------------------
     # Package and return results
