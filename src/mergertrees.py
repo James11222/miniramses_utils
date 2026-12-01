@@ -36,7 +36,7 @@ same elegant 5-phase layout algorithm described in ``mergertreeplot_guide.md``:
 
 Typical usage
 -------------
-    >>> import miniramses as ram, mk_tracks as mk, mergertrees as mt
+    >>> import ramses as ram, mk_tracks as mk, mergertrees as mt
     >>> tracks = mk.mk_track(100, n_cores=8, min_part=0)   # keep all resolved tracks
     >>> info   = ram.rd_info(100)                    # for unit conversions
     >>> fig, ax = mt.plot_merger_tree(tracks, info=info)        # auto-pick main halo
@@ -160,7 +160,7 @@ class MergerTree:
     root : int, optional
         ``birth_id`` of the halo to use as the tree root.  If omitted, the most
         massive halo that *survives* to the final snapshot is chosen automatically.
-    info : miniramses.Info, optional
+    info : ramses.Info, optional
         Only needed when colouring nodes by a physical field that requires unit
         conversion (e.g. ``mass`` -> Msun).
 
@@ -759,7 +759,7 @@ def plot_merger_tree(tracks, root=None, info=None, ax=None, **kwargs):
         Output of :func:`mk_tracks.mk_track`.
     root : int, optional
         ``birth_id`` of the root halo (auto-selected if omitted).
-    info : miniramses.Info, optional
+    info : ramses.Info, optional
         Needed only for physical-unit colourbars.
     ax : matplotlib.axes.Axes, optional
         Axes to draw on.
@@ -803,7 +803,7 @@ def _main(argv=None):
     args = parser.parse_args(argv)
 
     import mk_tracks as mk
-    import miniramses as ram
+    import ramses as ram
 
     mk_kwargs = {"path": args.path, "min_part": 0}
     if args.ncores is not None:

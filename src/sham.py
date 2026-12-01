@@ -1,7 +1,7 @@
 import numpy as np
 import treecorr
 from astropy import units as u
-import miniramses as ram
+import ramses as ram
 from scipy.interpolate import interp1d
 import pyccl as ccl
 

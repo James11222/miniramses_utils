@@ -15,7 +15,7 @@ Main Functions:
 """
 
 import numpy as np
-import miniramses as ram
+import ramses as ram
 import matplotlib.pyplot as plt
 from multiprocessing import Pool, cpu_count
 from functools import partial
@@ -105,7 +105,7 @@ MPC_CM = 3.0856775814913673e24
 #         r200c (where density = 200 * critical density) [code units]
 #     c200 : float or array-like
 #         Concentration parameter for c200c (r200c / rs)
-#     info : miniramses.Info
+#     info : ramses.Info
 #         Info object containing cosmological parameters
 
 #     Returns
@@ -137,7 +137,7 @@ MPC_CM = 3.0856775814913673e24
 #         Concentration parameter (r200 / rs)
 #     rmax : float or array-like
 #         Radius of maximum circular velocity [code units]
-#     info : miniramses.Info
+#     info : ramses.Info
 #         Info object containing cosmological parameters
 
 #     Returns
@@ -774,7 +774,7 @@ def collect(tree, itrack):
 #         Peak tree data with birth_id, merging_id, birth_date, merging_date
 #     tracks : dict, optional
 #         Track data from mk_track() (required for colored nodes)
-#     info : miniramses.Info, optional
+#     info : ramses.Info, optional
 #         Info object for unit conversions (required for colored nodes)
 # 
 #     Other Parameters

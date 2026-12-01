@@ -1,5 +1,5 @@
 import numpy as np
-import miniramses as ram 
+import ramses as ram 
 import treecorr
 import astropy.units as u  
 import astropy.constants as const
@@ -24,7 +24,7 @@ class Simulation:
         path (str): Path to the simulation data.
         snapshot (int): Snapshot number to analyze.
         npart (int): Number of particles in the simulation.
-        info (object): Simulation information object from miniramses.
+        info (object): Simulation information object from ramses.
         L_box (float): Box size of the simulation in Mpc/h.
         sim_name (str): Name of the simulation.
         cosmo (object): Cosmology object from pyccl.
