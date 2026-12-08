@@ -3,7 +3,7 @@ RAMSES Particle Track Analysis - Optimized Parallel Version
 =============================================================
 
 This module provides utilities for reading and analyzing particle/tracer outputs
-from MINI-RAMSES simulations. It builds time-series histories for tracked objects
+from ramses2 simulations. It builds time-series histories for tracked objects
 including positions, velocities, masses, and halo properties.
 
 Main Functions:
@@ -20,6 +20,7 @@ import matplotlib.pyplot as plt
 from multiprocessing import Pool, cpu_count
 from functools import partial
 from tqdm import tqdm
+import astropy.units as u
 
 # Set random seed for reproducibility
 np.random.seed(42)
@@ -70,139 +71,6 @@ SHAM_FIELDS = ('above_thresh',)
 # ALL FIELDS: this represents every available field constructed from the clump catalogues
 ALL_FIELDS = (INFO_FIELDS + tuple(PART_FIELDS) + CLUMP_FIELDS + SPECIAL_FIELDS
               + tuple(DERIVED_FIELDS) + SHAM_FIELDS)
-
-# Megaparsec in cm, used to get the comoving box size in Mpc/h
-MPC_CM = 3.0856775814913673e24
-
-
-# =============================================================================
-# HELPER FUNCTIONS
-# =============================================================================
-
-# def f(x):
-#     """
-#     NFW profile helper function.
-
-#     Parameters
-#     ----------
-#     x : float or array-like
-#         Dimensionless radius (r/rs)
-
-#     Returns
-#     -------
-#     float or array-like
-#         Value of ln(1+x) - x/(1+x)
-#     """
-#     return np.log(1 + x) - x / (1 + x)
-
-# def compute_M200(r200, c200, info):
-#     """
-#     Compute M200c for an NFW halo.
-
-#     Parameters
-#     ----------
-#     r200 : float or array-like
-#         r200c (where density = 200 * critical density) [code units]
-#     c200 : float or array-like
-#         Concentration parameter for c200c (r200c / rs)
-#     info : ramses.Info
-#         Info object containing cosmological parameters
-
-#     Returns
-#     -------
-#     float or array-like
-#         M200c mass [code units]
-#     """
-
-#     rho_m = 1.0 # Mean matter density in code units 
-#     omega_mz = info.omega_m * info.aexp**(-3) / (info.omega_m * info.aexp**(-3) + info.omega_l)
-#     d200c = 200 / omega_mz  # 200 times the critical density
-#     # d200c = 200  # 200 times the background density (HACK FOR OLD SIMS)
-
-#     M200 = (4 * np.pi / 3) * r200**3 * d200c * rho_m
-#     return M200
-
-# def compute_vmax(r200, c200, rmax, info):
-#     """
-#     Compute maximum circular velocity (Vmax) for an NFW halo.
-
-#     Uses the formalism from Mo, van den Bosch & White (2010),
-#     Galaxy Formation and Evolution, pages 352-353.
-
-#     Parameters
-#     ----------
-#     r200 : float or array-like
-#         Virial radius (where density = 200 * critical density) [code units]
-#     c200 : float or array-like
-#         Concentration parameter (r200 / rs)
-#     rmax : float or array-like
-#         Radius of maximum circular velocity [code units]
-#     info : ramses.Info
-#         Info object containing cosmological parameters
-
-#     Returns
-#     -------
-#     float or array-like
-#         Maximum circular velocity [code units]
-#     """
-#     rho_m = 1.0  # Mean matter density in code units
-#     G = 3 / (8 * np.pi) * info.omega_m * info.aexp  # Gravitational constant (H0=1)
-
-#     rs = r200 / c200  # Scale radius
-#     xmax = rmax / rs  # Dimensionless radius at Vmax
-
-#     # Characteristic overdensity
-#     delta_char = (200 / 3) * (c200**3 / f(c200))
-
-#     # Mass enclosed at rmax
-#     M_max = 4 * np.pi * rho_m * delta_char * rs**3 * f(xmax)
-
-#     # Maximum circular velocity
-#     V_max = np.sqrt(G * M_max / rmax)
-
-#     return V_max
-
-
-# def compute_max_running_average(x, y, window_size=3):
-#     """
-#     Compute the maximum running average of y over a sliding window.
-
-#     Parameters
-#     ----------
-#     x : array-like
-#         Independent variable (e.g., time or scale factor)
-#     y : array-like
-#         Dependent variable to average (e.g., mass)
-#     window_size : int, default=3
-#         Number of points in the sliding window
-
-#     Returns
-#     -------
-#     x_ave_max : float
-#         Value of x corresponding to maximum running average
-#     y_ave_max : float
-#         Maximum running average value
-#     """
-
-#     i = 0
-#     y_ave_max, x_ave_max = 0, 0
-#     y_window, x_window = [], []
-
-#     if len(x) <= window_size: # not enough points for running average
-#         return max(x), max(y)
-
-#     while i < len(x):
-#         if len(y_window) < window_size - 1:
-#             y_window.append(y[i]); x_window.append(x[i])
-#         else:
-#             y_window.append(y[i]); x_window.append(x[i])
-#             y_ = sum(y_window) / window_size; x_ = sum(x_window) / window_size
-#             y_ave_max = np.maximum(y_ave_max, y_)
-#             if y_ave_max == y_: x_ave_max = x_
-#             y_window.pop(0); x_window.pop(0)
-#         i += 1
-
-#     return x_ave_max, y_ave_max
 
 
 def compute_running_peak(y, window_size=3):
@@ -358,7 +226,7 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
     fields : tuple of str
         Per-snapshot fields to extract, as returned by resolve_fields
     kwargs : dict
-        Additional arguments for miniramses readers
+        Additional arguments for ramses readers
 
     Returns
     -------
@@ -372,7 +240,7 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
     # -------------------------------------------------------------------------
     try:
         tt = ram.rd_part(iout, prefix="tree", peak=True, silent=True, **kwargs)
-        info = ram.rd_info(iout, **kwargs)
+        info = ram.rd_info(iout, **{**kwargs, 'units': True})
     except FileNotFoundError:
         return None  # Peak data doesn't exist
     except Exception as e:
@@ -415,7 +283,32 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
     matched = (peak_id > 0) & (cc.index[ipeak] == peak_id)
     orphan = tt.tracking_id[ii] == 0
     merged = tt.merging_id[ii] > 0
-    live = matched & ~orphan & ~merged  # Halo properties only for these
+
+    # =========================================================================
+    # TEMPORARY FIX (2026-12-05): shared peak claims at off-tree-step outputs.
+    # REMOVE once ramses2 runs the tree step (tree_in_peak) at every output step.
+    #
+    # With nstep_per_tree > 1, outputs that fall between tree steps get fresh
+    # peak_ids from the output clump finder but stale tracking/merging flags.
+    # Tracers of subclumps that dissolved since the last tree step then carry
+    # the host's peak_id and still look live, so several live tree particles
+    # claim one peak. Only the oldest (smallest birth_id) owns the clump, as
+    # min_tree_id does in RAMSES; the others get no clump fields and pop = 0
+    # at this output. No-op on outputs (and runs) without shared claims.
+    # =========================================================================
+    claim = matched & ~orphan & ~merged
+    rows = np.where(claim)[0]  # already in birth_id order (ii sorts by birth_id)
+    _, first = np.unique(peak_id[rows], return_index=True)  # oldest claimant per peak
+    owner = np.zeros(ntrack, dtype=bool)
+    owner[rows[first]] = True
+    shared = claim & ~owner  # non-owner claimants
+    live = claim & owner  # Halo properties only for these
+    assert np.unique(peak_id[live]).size == live.sum(), 'a peak has more than one owner'
+    if verbose and shared.any():
+        print(f"Output {iout}: {shared.sum()} tree particles share a peak with an older one")
+    # =========================================================================
+    # END TEMPORARY FIX (without it: live = matched & ~orphan & ~merged)
+    # =========================================================================
 
     # -------------------------------------------------------------------------
     # Fill output arrays
@@ -423,7 +316,10 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
     snap = {f: np.zeros(ngal) for f in fields}
 
     for f in fields:
-        if f in INFO_FIELDS:
+        if f == 'texp':
+            # units=True gives texp in s; keep tracks in code units
+            snap[f][:ntrack] = (info.texp / info.unit_t).to_value(u.dimensionless_unscaled)
+        elif f in INFO_FIELDS:
             snap[f][:ntrack] = getattr(info, f)
         elif f in PART_FIELDS:
             snap[f][:ntrack] = PART_FIELDS[f](tt)[ii]
@@ -434,18 +330,19 @@ def process_snapshot(iout, ngal, ind, sigma, verbose, fields, kwargs):
     # scales as 1/aexp (unit_l ~ aexp, unit_t ~ aexp^2), so code-unit vmax from
     # different snapshots cannot be compared. mk_track takes the running peak
     # of vmax (vmax_peak) across snapshots, so the conversion must happen here,
-    # with this snapshot's unit_v. unit_v is in cm/s with or without units=True.
+    # with this snapshot's unit_v.
     if 'vmax' in snap:
-        unit_v = getattr(info.unit_v, 'value', info.unit_v)
-        snap['vmax'] *= unit_v / 1e5
+        snap['vmax'] *= info.unit_v.to(u.km / u.s).value
 
     if 'peak_id' in snap:
         snap['peak_id'][:ntrack][live] = peak_id[live]
 
     # Classify Population Type (simplified)
     if 'pop' in snap:
-        snap['pop'][:ntrack][matched & cc.is_central[ipeak]] = 1  # Central
-        snap['pop'][:ntrack][matched & cc.is_satellite[ipeak]] = 2  # Satellite
+        # TEMPORARY FIX: `& ~shared` keeps non-owner claimants at pop = 0 (see above);
+        # REMOVE `& ~shared` together with that block.
+        snap['pop'][:ntrack][matched & ~shared & cc.is_central[ipeak]] = 1  # Central
+        snap['pop'][:ntrack][matched & ~shared & cc.is_satellite[ipeak]] = 2  # Satellite
 
     snap['iout'] = iout
     return snap
@@ -510,7 +407,10 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
         - vx, vy, vz : Cartesian velocities [code units]
         - peak_id : Associated peak ID
         - pop : Population type (1=central, 2=satellite, -1=permanent orphan,
-          0=no matched clump, nan=merged)
+          0=no matched clump, nan=merged). TEMPORARY FIX: 0 also marks a
+          tree particle that shares its peak with an older live one at that
+          output (ramses2 nstep_per_tree > 1); remove with the fix in
+          process_snapshot.
         - birth_id : ID of the tracked object
         - tracking_id : Tracking ID (0 if orphan)
         - merging_id : birth_id of the merge target (0 if not merged)
@@ -552,7 +452,7 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
         raise ValueError("above_thresh needs nthresh (comoving number density in h^3/Mpc^3)")
 
     # Read initial snapshot to determine number of tracks
-    info = ram.rd_info(snapshot, **kwargs)
+    info = ram.rd_info(snapshot, **{**kwargs, 'units': True})
     t = ram.rd_part(snapshot, prefix="tree", silent=True, **kwargs)
     ind = np.argsort(t.birth_id)
     ngal = len(ind)
@@ -690,11 +590,7 @@ def mk_track(snapshot, fields=DEFAULT_FIELDS, **kwargs):
     # -------------------------------------------------------------------------
     if 'above_thresh' in fields:
         # Comoving box size in Mpc/h (unit_l is physical, so divide by aexp)
-        unit_l = getattr(info.unit_l, 'value', info.unit_l)
-        boxlen = getattr(info.boxlen, 'value', info.boxlen)
-        if hasattr(info.boxlen, 'value'):
-            boxlen = boxlen / unit_l  # units=True stores boxlen already in cm
-        l_box = boxlen * unit_l / info.aexp / MPC_CM * info.h
+        l_box = (info.boxlen / info.aexp).to(u.Mpc).value * info.h
         n_keep = int(round(nthresh * l_box**3))
 
         if verbose:
@@ -726,7 +622,7 @@ def collect(tree, itrack):
 
     Parameters
     ----------
-    tree : miniramses.Part
+    tree : ramses.Part
         Tree particle data with merging_id and birth_id arrays
     itrack : int
         Birth ID of the root halo to trace
@@ -753,146 +649,3 @@ def collect(tree, itrack):
 
     return res
 
-
-# =============================================================================
-# PLOTTING FUNCTIONS
-# =============================================================================
-
-# def plot_tree(itrack, peak_tree, tracks=None, info=None, **kwargs):
-#     """
-#     Visualize merger tree with colored nodes showing halo evolution.
-# 
-#     Creates a tree diagram where horizontal position represents birth_id and
-#     vertical position represents time. Nodes can be colored by any field
-#     (mass, r200, c200, etc.).
-# 
-#     Parameters
-#     ----------
-#     itrack : int
-#         Birth ID of the root halo
-#     peak_tree : miniramses.Part
-#         Peak tree data with birth_id, merging_id, birth_date, merging_date
-#     tracks : dict, optional
-#         Track data from mk_track() (required for colored nodes)
-#     info : ramses.Info, optional
-#         Info object for unit conversions (required for colored nodes)
-# 
-#     Other Parameters
-#     ----------------
-#     field : str, optional
-#         Field to color nodes by: 'mass', 'r200', 'c200', etc. (default: 'mass')
-#     marker_size : float, optional
-#         Fixed marker size, or -1 for size scaling with field (default: -1)
-#     norm : {'log', 'linear'}, optional
-#         Color normalization (default: 'log')
-#     cmap : str, optional
-#         Matplotlib colormap name (default: 'viridis')
-#     vmin : float, optional
-#         Minimum value for color scaling in code units
-#     vmax : float, optional
-#         Maximum value for color scaling in code units
-# 
-#     Returns
-#     -------
-#     fig : matplotlib.figure.Figure
-#         Figure object
-#     ax : matplotlib.axes.Axes
-#         Axes object
-# 
-#     Examples
-#     --------
-#     >>> # Basic tree structure
-#     >>> fig, ax = plot_tree(42, peak_tree)
-# 
-#     >>> # Colored by mass with custom colormap
-#     >>> fig, ax = plot_tree(42, peak_tree, tracks=tracks, info=info,
-#     ...                     field='mass', cmap='plasma')
-# 
-#     >>> # Colored by concentration with linear scaling
-#     >>> fig, ax = plot_tree(42, peak_tree, tracks=tracks, info=info,
-#     ...                     field='c200', norm='linear')
-#     """
-#     fig, ax = plt.subplots(1, 1, figsize=(8, 10))
-# 
-#     # Parse kwargs
-#     field = kwargs.get("field", 'mass')
-#     marker_size = kwargs.get("marker_size", -1)
-#     norm = kwargs.get("norm", 'log')
-#     norm_func = plt.cm.colors.LogNorm if norm == 'log' else plt.cm.colors.Normalize
-#     cmap = kwargs.get("cmap", 'viridis')
-#     _vmin = kwargs.get("vmin", None)
-#     _vmax = kwargs.get("vmax", None)
-# 
-#     # Collect merger tree
-#     merger_tree = collect(peak_tree, itrack)
-# 
-#     # Plot tree structure
-#     for idb in merger_tree:
-#         ind = np.where(peak_tree.birth_id == idb)
-#         idm = peak_tree.merging_id[ind][0].astype(int)
-#         tm = peak_tree.merging_date[ind][0]
-#         tb = peak_tree.birth_date[ind][0]
-#         tend = 0 if tm == -1000.0 else tm
-# 
-#         # Horizontal segment (merger connection)
-#         ax.plot([idm, idb], [tend, tend], color='k', linewidth=1.5, zorder=0)
-# 
-#         # Vertical segment (lifetime)
-#         ax.plot([idb, idb], [tb, tend], color='k', linewidth=1.5, zorder=0)
-# 
-#         # Add colored scatter points if tracks provided
-#         if tracks is not None and info is not None:
-#             valid_mask = (
-#                 (tracks[field][idb - 1] > 0) &
-#                 (tracks['aexp'][idb - 1] > 0) &
-#                 (tracks['texp'][idb - 1] <= tend)
-#             )
-# 
-#             # Setup colorbar once for root halo
-#             if idb == merger_tree[0]:
-#                 vmin = _vmin if _vmin is not None else np.min(tracks[field][idb - 1][valid_mask])
-#                 vmax = _vmax if _vmax is not None else np.max(tracks[field][idb - 1][valid_mask])
-# 
-#                 # Unit conversions
-#                 conversion_factor = {
-#                     'mass': (info.unit_d * info.unit_l**3) / 2e33,  # to Msun
-#                     'r200': info.unit_l * 3.24078e-25  # to kpc
-#                 }.get(field, 1.0)
-# 
-#                 label = {
-#                     'mass': r'$M_{200} \; [\mathrm{M}_\odot]$',
-#                     'r200': r'$r_{200} \; [\mathrm{kpc}]$',
-#                     'c200': r'$c_{200}$'
-#                 }.get(field, field)
-# 
-#                 ax.set_xlabel('Birth ID')
-#                 ax.set_ylabel('Time [code units]')
-# 
-#                 fig.colorbar(
-#                     plt.cm.ScalarMappable(
-#                         norm=norm_func(vmin * conversion_factor, vmax * conversion_factor),
-#                         cmap=cmap
-#                     ),
-#                     ax=ax,
-#                     orientation='vertical',
-#                     label=label
-#                 )
-# 
-#             # Scale marker size
-#             s = marker_size if marker_size > 0 else 1e3 * (tracks[field][idb - 1][valid_mask] / vmax)
-# 
-#             # Plot colored points
-#             ax.scatter(
-#                 np.full(np.sum(valid_mask), idb),
-#                 tracks['texp'][idb - 1][valid_mask],
-#                 c=tracks[field][idb - 1][valid_mask],
-#                 s=s,
-#                 norm=norm_func(vmin, vmax),
-#                 cmap=cmap,
-#                 edgecolor='k',
-#                 linewidth=0.5,
-#                 zorder=10
-#             )
-# 
-#     ax.grid(alpha=0.3)
-#     return fig, ax

@@ -1,22 +1,22 @@
 """
-mergertrees.py - Object-oriented merger-tree construction & plotting for MINI-RAMSES
-====================================================================================
+mergertrees.py - Object-oriented merger-tree construction & plotting for RAMSES2
+================================================================================
 
-A faithful re-implementation, for the MINI-RAMSES data format, of the merger-tree
+A faithful re-implementation, for the RAMSES2 data format, of the merger-tree
 diagram produced by the official RAMSES script ``utils/py/mergertreeplot.py``.
 
 Why a re-implementation was needed
 ----------------------------------
 The RAMSES script consumes per-snapshot *progenitor / descendant* lists and treats
 a tree node as a *(clump, snapshot)* pair, collapsing chains of "main progenitors"
-into branches.  MINI-RAMSES exposes its merger history completely differently: the
+into branches.  RAMSES2 exposes its merger history completely differently: the
 ``mk_tracks.mk_track`` pipeline already follows every tracked object continuously
 through time, so **one tracked object is already one branch** (a vertical chain of
 the snapshots in which it is a resolved clump).  Mergers are encoded by a single
 field per object, ``merging_id`` -- the ``birth_id`` of the halo it eventually
 merges into (0 if it survives to z=0).
 
-That makes the MINI-RAMSES tree a *simplified* RAMSES tree, and lets us port the
+That makes the RAMSES2 tree a *simplified* RAMSES tree, and lets us port the
 same elegant 5-phase layout algorithm described in ``mergertreeplot_guide.md``:
 
     1. Build   : turn the ``mk_track`` dict into ``Branch`` objects + a children map,
@@ -32,13 +32,13 @@ same elegant 5-phase layout algorithm described in ``mergertreeplot_guide.md``:
                  dual y-axis (snapshot on the left, redshift on the right), and a
                  dot (or labelled box) per node.  Nodes can be coloured per-column
                  (structure view) or by a physical field -- mass, vmax, ... -- read
-                 straight from the ``tracks`` dict (the MINI-RAMSES extension).
+                 straight from the ``tracks`` dict (the RAMSES2 extension).
 
 Typical usage
 -------------
     >>> import ramses as ram, mk_tracks as mk, mergertrees as mt
     >>> tracks = mk.mk_track(100, n_cores=8, min_part=0)   # keep all resolved tracks
-    >>> info   = ram.rd_info(100)                    # for unit conversions
+    >>> info   = ram.rd_info(100, units=True)        # for physical colorbars
     >>> fig, ax = mt.plot_merger_tree(tracks, info=info)        # auto-pick main halo
     >>> fig, ax = mt.plot_merger_tree(tracks, root=14)          # explicit root
     >>> fig, ax = mt.plot_merger_tree(tracks, color_by='mass', info=info)
@@ -49,7 +49,7 @@ Or the object-oriented form, mirroring the RAMSES design:
     >>> print(tree.summary())
     >>> fig, ax = tree.plot(labels=True)
 
-Author: ported for MINI-RAMSES from Mladen Ivkovic's RAMSES ``mergertreeplot.py``.
+Author: ported for RAMSES2 from Mladen Ivkovic's RAMSES ``mergertreeplot.py``.
 """
 
 import numpy as np
@@ -57,6 +57,20 @@ import matplotlib.pyplot as plt
 import matplotlib as mpl
 from collections import defaultdict
 import astropy.units as u
+
+# Colorbar labels for track fields (keys match mk_tracks.ALL_FIELDS)
+_LATEX = {
+    "mass": r"M_{\rm clump}",
+    "mass_peak": r"M_{\rm clump,peak}",
+    "mpatch": r"M_{\rm patch}",
+    "m200c": r"M_{\rm 200c}",
+    "m200c_peak": r"M_{\rm 200c,peak}",
+    "r200c": r"r_{\rm 200c}",
+    "rmax": r"r_{\max}",
+    "c200c": r"c_{\rm 200c}",
+    "vmax": r"V_{\max}",
+    "vmax_peak": r"V_{\rm peak}",
+}
 
 
 # =============================================================================
@@ -97,10 +111,10 @@ class Column:
 
 class Branch:
     """
-    One MINI-RAMSES tracked object across its whole lifetime -- i.e. one vertical
+    One RAMSES2 tracked object across its whole lifetime -- i.e. one vertical
     track in the diagram.
 
-    This is the MINI-RAMSES analogue of a RAMSES *branch* (a main-progenitor
+    This is the RAMSES2 analogue of a RAMSES *branch* (a main-progenitor
     spine).  Because ``mk_track`` already follows each object continuously, a
     branch needs no list of per-snapshot nodes; it just remembers the snapshots
     in which it is a resolved clump.
@@ -385,8 +399,8 @@ class MergerTree:
             'column'  - each branch gets its own colour (structure view);
             'black'   - plain black tree, like the RAMSES esthetic figure;
             <field>   - any per-snapshot field in ``tracks`` ('mass', 'vmax',
-                        'r200', 'c200', 'm200', ...): node dots are coloured by that
-                        field's value with a colorbar (the MINI-RAMSES extension).
+                        'm200c', 'r200c', 'c200c', 'mass_peak', ...): node dots are coloured by that
+                        field's value with a colorbar (the RAMSES2 extension).
         labels : bool, default False
             Draw the ``birth_id`` in a coloured box at each node instead of a dot.
         marker_size : float, default 6
@@ -611,35 +625,32 @@ class MergerTree:
     def _field_conversion(self, field):
         """Code-unit -> physical conversion factor and a colorbar label."""
 
+        # mk_track already converts vmax to physical km/s at each snapshot
+        if field in ("vmax", "vmax_peak"):
+            return 1.0, rf"${_LATEX[field]}\;[\mathrm{{km/s}}]$"
+
         if self.info is not None:
             try:
                 # Check to see if units were used in info object, if not warn the user and use code units instead.
-                if field == "mass":
+                if field in ("mass", "mass_peak", "mpatch", "m200c", "m200c_peak"):
                     conv = self.info.unit_m.to(u.Msun).value * self.info.h # cgs to Msun/h
-                    return conv, r"$M_{\rm clump}\;[\mathrm{M}_\odot/h]$"
-                if field == "m200":
-                    conv = self.info.unit_m.to(u.Msun).value * self.info.h # cgs to Msun/h
-                    return conv, r"$M_{\rm 200c}\;[\mathrm{M}_\odot/h]$"
-                if field == "r200":
+                    return conv, rf"${_LATEX[field]}\;[\mathrm{{M}}_\odot/h]$"
+                if field in ("r200c", "rmax"):
                     conv = self.info.unit_l.to(u.kpc).value * self.info.h # cgs to kpc/h
-                    return conv, r"$r_{\rm 200c}\;[\mathrm{kpc}/h]$"
-                    
+                    return conv, rf"${_LATEX[field]}\;[\mathrm{{kpc}}/h]$"
+
             except AttributeError:
                 import warnings
                 warnings.warn(
-                    "Please set units=True when loading info with miniramses.py to get physical units"
+                    "Please set units=True when loading info with ramses.rd_info to get physical units; "
                     "using code units for now.",
                     stacklevel=3,
                 )
-            
-        labels = {"vmax": r"$V_{\max}$ [code units]",
-                  "r200": r"$r_{\rm 200c}$ [code units]",
-                  "c200": r"$c_{\rm 200c}$", 
-                  "mass": r"$M_{\rm clump}$ [code units]",
-                  "m200": r"$M_{\rm 200c}$ [code units]"
-                 }
-                  
-        return 1.0, labels.get(field, field)
+
+        if field in _LATEX:
+            unit = "" if field == "c200c" else " [code units]"
+            return 1.0, rf"${_LATEX[field]}${unit}"
+        return 1.0, field
 
     # ------------------------------------------------------------- axis style
     def _auto_figsize(self):
@@ -786,7 +797,7 @@ def plot_merger_tree(tracks, root=None, info=None, ax=None, **kwargs):
 def _main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(
-        description="Build and plot a MINI-RAMSES merger tree.")
+        description="Build and plot a RAMSES2 merger tree.")
     parser.add_argument("snapshot", type=int,
                         help="final snapshot number to analyse (e.g. 100)")
     parser.add_argument("root", type=int, nargs="?", default=None,
@@ -809,7 +820,7 @@ def _main(argv=None):
     if args.ncores is not None:
         mk_kwargs["n_cores"] = args.ncores
     tracks = mk.mk_track(args.snapshot, **mk_kwargs)
-    info = ram.rd_info(args.snapshot, path=args.path)
+    info = ram.rd_info(args.snapshot, path=args.path, units=True)
 
     tree = MergerTree(tracks, root=args.root, info=info)
     print(tree.summary())
