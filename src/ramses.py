@@ -1900,6 +1900,7 @@ def rd_clump(nout,**kwargs):
         txt = "Found "+str(len(cat.index))+" clumps"
         print(txt)
     return cat
+    
 
 def plot_tree(nout,pid,**kwargs):
 
