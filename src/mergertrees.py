@@ -19,7 +19,7 @@ merges into (0 if it survives to z=0).
 That makes the RAMSES2 tree a *simplified* RAMSES tree, and lets us port the
 same elegant 5-phase layout algorithm described in ``mergertreeplot_guide.md``:
 
-    1. Build   : turn the ``mk_track`` dict into ``Branch`` objects + a children map,
+    1. Build   : turn the ``mk_track`` Track into ``Branch`` objects + a children map,
                  then BFS from a chosen root to gather the tree.
     2. Size    : recursively count sub-branches (``branches_tot``) per branch.
     3. Sort    : order sibling branches by merge time (earliest first), ties broken
@@ -32,12 +32,13 @@ same elegant 5-phase layout algorithm described in ``mergertreeplot_guide.md``:
                  dual y-axis (snapshot on the left, redshift on the right), and a
                  dot (or labelled box) per node.  Nodes can be coloured per-column
                  (structure view) or by a physical field -- mass, vmax, ... -- read
-                 straight from the ``tracks`` dict (the RAMSES2 extension).
+                 straight from the ``tracks`` Track (the RAMSES2 extension).
 
 Typical usage
 -------------
     >>> import ramses as ram, mk_tracks as mk, mergertrees as mt
-    >>> tracks = mk.mk_track(100, n_cores=8, min_part=0)   # keep all resolved tracks
+    >>> tracks = mk.mk_track(mk.DEFAULT_FIELDS, 100, '/path/to/sim', ncores=8,
+    ...                      min_part=0)                 # keep all resolved tracks
     >>> info   = ram.rd_info(100, units=True)        # for physical colorbars
     >>> fig, ax = mt.plot_merger_tree(tracks, info=info)        # auto-pick main halo
     >>> fig, ax = mt.plot_merger_tree(tracks, root=14)          # explicit root
@@ -161,11 +162,11 @@ class Branch:
 
 class MergerTree:
     """
-    Build and draw a merger tree from a ``mk_tracks.mk_track`` dictionary.
+    Build and draw a merger tree from a ``mk_tracks.Track``.
 
     Parameters
     ----------
-    tracks : dict
+    tracks : mk_tracks.Track or dict
         Output of :func:`mk_tracks.mk_track`.  Uses the ``mass``, ``merging_id``,
         ``birth_id`` and ``aexp`` arrays, all shaped ``(ngal, nsnap)``.  Rows are
         matched by ``birth_id``, so masked tracks work.  Build them with
@@ -217,7 +218,7 @@ class MergerTree:
 
     def _build(self, root):
         """
-        Phase 0/1 -- turn the tracks dict into Branch objects, wire up the
+        Phase 0/1 -- turn the tracks into Branch objects, wire up the
         children map (who merges into whom), pick a root, and gather its tree.
         """
         # One Branch per object that is ever a resolved clump.
@@ -267,8 +268,8 @@ class MergerTree:
         Without smoothing, the snapshots where an object is a resolved clump
         (``mass > 0``) and the snapshots where it is flagged as merged are
         disjoint, with the merger strictly *after* the last clump snapshot, so a
-        merger connector always points forward in time.  ``mk_track`` optionally
-        *smooths* the mass history (its ``bins`` kwarg, default 1), which bleeds
+        merger connector always points forward in time.  ``Track.apply_smoothing``
+        *smooths* the mass history, which bleeds
         mass into the post-merger snapshots and inflates the apparent lifetime --
         making a connector point backward in time and, more importantly,
         producing incorrect merger/lifetime values if those are quoted.  Mass
@@ -283,10 +284,10 @@ class MergerTree:
             warnings.warn(
                 f"Branch(es) {preview} have a clump lifetime that extends past "
                 "their merger snapshot. This is a sign that the mass history was "
-                "smoothed when the tracks were built (mk_track's `bins` kwarg), "
+                "smoothed (Track.apply_smoothing), "
                 "which inflates lifetimes and would report incorrect merger times. "
-                "Rebuild the tracks without smoothing for a correct merger tree, "
-                "e.g. mk_tracks.mk_track(snapshot, bins=1).",
+                "Remove the smoothing for a correct merger tree, "
+                "e.g. track.apply_smoothing('mass', 1).",
                 stacklevel=3,
             )
 
@@ -766,7 +767,7 @@ def plot_merger_tree(tracks, root=None, info=None, ax=None, **kwargs):
 
     Parameters
     ----------
-    tracks : dict
+    tracks : mk_tracks.Track or dict
         Output of :func:`mk_tracks.mk_track`.
     root : int, optional
         ``birth_id`` of the root halo (auto-selected if omitted).
@@ -816,10 +817,10 @@ def _main(argv=None):
     import mk_tracks as mk
     import ramses as ram
 
-    mk_kwargs = {"path": args.path, "min_part": 0}
-    if args.ncores is not None:
-        mk_kwargs["n_cores"] = args.ncores
-    tracks = mk.mk_track(args.snapshot, **mk_kwargs)
+    from multiprocessing import cpu_count
+    ncores = args.ncores if args.ncores is not None else max(cpu_count() - 1, 1)
+    tracks = mk.mk_track(mk.DEFAULT_FIELDS, args.snapshot, args.path,
+                         ncores=ncores, min_part=0)
     info = ram.rd_info(args.snapshot, path=args.path, units=True)
 
     tree = MergerTree(tracks, root=args.root, info=info)
