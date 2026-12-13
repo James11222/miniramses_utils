@@ -13,6 +13,7 @@ The costly step runs once:
 Everything after that is cheap and can be repeated on the same Track:
 
 >>> track = Track.load('tracks_100.npz')
+>>> track.apply_despike()
 >>> track.apply_smoothing(['mass'], 5)
 >>> track.apply_lognormal_scatter('vmax_peak', 0.05)
 >>> track.flag_above_thresh('vmax_peak', [1e-3, 3e-3], [0.5, 1.0])
@@ -218,6 +219,204 @@ def smooth_resolved(y, window):
     out = np.zeros_like(y, dtype=float)
     np.put_along_axis(out, order, smoothed, axis=1)
     return np.where(resolved, out, y)
+
+
+def _median_ignore_nan(x):
+    """
+    Median over the last axis, ignoring NaN, and the number of finite values.
+
+    Sort-based (NaN sorts to the end), about 3x faster than np.nanmedian.
+    The median is NaN where every value is NaN.
+    """
+    s = np.sort(x, axis=-1)
+    n = np.isfinite(x).sum(axis=-1)
+    lo = np.take_along_axis(s, np.maximum((n - 1) // 2, 0)[..., None], -1)[..., 0]
+    hi = np.take_along_axis(s, np.maximum(n // 2, 0)[..., None], -1)[..., 0]
+    return np.where(n > 0, 0.5 * (lo + hi), np.nan), n
+
+
+def despike_mask(mass, factor=4.0, nside=5, min_side=2, max_iter=5, m_min=0.0,
+                 chunk=100_000):
+    """
+    Flag resolved snapshots where mass is a short spike or dip.
+
+    Works on the resolved snapshots (mass > 0) of each row in time order, so
+    gaps are skipped. A point is flagged if it is more than `factor` above
+    both, or more than `factor` below both, of the medians of the up to
+    `nside` resolved points before and after it (each side needs at least
+    `min_side` points). In a track whose resolved history ends before the
+    last snapshot (orphaned or merged), the last points, with fewer than
+    `min_side` points after them, are flagged if they are more than `factor`
+    above the median before them. An excursion is skipped if the point and
+    the medians it is compared with are all below m_min. The test is
+    repeated without the flagged points, on the rows that changed, until
+    nothing new is flagged, which peels longer spikes from their edges
+    inwards.
+
+    These excursions come from the tracer particle matching the wrong clump
+    for a few outputs: a satellite tracer sitting in a sub-peak of its own
+    clump (dip), or a subhalo tracer taking its host's root peak (spike).
+
+    Parameters
+    ----------
+    mass : ndarray, shape (ngal, nsnap)
+        Clump mass per snapshot, 0 where unresolved
+    factor : float
+        Jump factor of a spike (up) or dip (down)
+    nside : int
+        Resolved points on each side in the reference medians
+    min_side : int
+        Minimum resolved points for a side to be used
+    max_iter : int
+        Maximum number of passes
+    m_min : float
+        Skip excursions entirely below this mass (same units as mass)
+    chunk : int
+        Rows per block (memory ~ chunk * nsnap * nside * 16 bytes)
+
+    Returns
+    -------
+    bad : ndarray of bool, shape (ngal, nsnap)
+        True at the flagged snapshots
+    """
+    ngal, nsnap = mass.shape
+    resolved0 = mass > 0
+    bad = np.zeros(mass.shape, dtype=bool)
+
+    # A row is "lost" if its last resolved snapshot is before the last one
+    last_res = nsnap - 1 - np.argmax(resolved0[:, ::-1], axis=1)
+    lost = resolved0.any(axis=1) & (last_res < nsnap - 1)
+
+    rows = np.arange(ngal)
+    for _ in range(max_iter):
+        changed = []
+        for s in range(0, rows.size, chunk):
+            r = rows[s:s + chunk]
+
+            # ---- trusted resolved points, compacted to the left of each row
+            resolved = resolved0[r] & ~bad[r]
+            order, valid = _compact(resolved)
+            y = np.where(valid, np.take_along_axis(mass[r], order, axis=1), np.nan)
+
+            # ---- the nside points before and after each compacted point
+            pad = np.full((r.size, nside), np.nan)
+            yp = np.concatenate([pad, y, pad], axis=1)
+            before = np.stack([yp[:, nside - k:nside - k + nsnap]
+                               for k in range(1, nside + 1)], axis=2)
+            after = np.stack([yp[:, nside + k:nside + k + nsnap]
+                              for k in range(1, nside + 1)], axis=2)
+            m_bef, n_bef = _median_ignore_nan(before)
+            m_aft, n_aft = _median_ignore_nan(after)
+
+            with np.errstate(invalid='ignore'):
+                # ---- two-sided spikes and dips
+                both = valid & (n_bef >= min_side) & (n_aft >= min_side)
+                flag = both & (((y > factor * m_bef) & (y > factor * m_aft))
+                               | ((y < m_bef / factor) & (y < m_aft / factor)))
+
+                # ---- one-sided spikes at the end of a lost row
+                end = valid & lost[r, None] & (n_bef >= min_side) & (n_aft < min_side)
+                flag |= end & (y > factor * m_bef)
+
+                # ---- skip excursions where the point and its medians are all below m_min
+                top = np.fmax(y, np.fmax(m_bef, np.where(end, np.nan, m_aft)))
+                flag &= top >= m_min
+
+            # ---- back to snapshot columns
+            new = np.zeros(resolved.shape, dtype=bool)
+            np.put_along_axis(new, order, flag, axis=1)
+            new &= resolved
+            bad[r] |= new
+            changed.append(r[new.any(axis=1)])
+
+        # ---- next pass only on the rows that got new flags
+        rows = np.concatenate(changed)
+        if rows.size == 0:
+            break
+    return bad
+
+
+def despike_fill(raw, bad, fields, max_gap=3):
+    """
+    Values to put at the snapshots flagged by despike_mask and in short gaps.
+
+    A flagged snapshot with a trusted resolved snapshot (mass > 0, not
+    flagged) on both sides is interpolated: each field linearly in log10
+    against aexp between the nearest trusted snapshots, and pop copied from
+    the trusted snapshot before. Otherwise (the end of a lost track) the
+    fields and pop are 0. A field that is not positive at either trusted
+    neighbour is also set to 0 there.
+
+    Gaps are unresolved snapshots (mass = 0) between two trusted ones, where
+    the tracer is briefly unbound or its clump is briefly merged into the
+    host by the clump finder. A gap is filled the same way when the trusted
+    snapshots on either side are at most max_gap + 1 snapshots apart
+    (flagged snapshots in between count towards the length).
+
+    Parameters
+    ----------
+    raw : dict of str -> ndarray (ngal, nsnap)
+        Unmodified fields; needs mass and aexp, and pop if present
+    bad : ndarray of bool, shape (ngal, nsnap)
+        From despike_mask
+    fields : iterable of str
+        Clump fields to fill
+    max_gap : int
+        Longest gap filled, in snapshots (0: no gap filling)
+
+    Returns
+    -------
+    rows, cols : ndarray of int
+        Modified snapshots: flagged ones, then filled gaps
+    interior : ndarray of bool
+        True where the values are interpolated, False where they are 0
+    gap : ndarray of bool
+        True at filled gaps (always interior)
+    fills : dict of str -> ndarray
+        New value of each field (and of pop, if in raw) at rows, cols
+    """
+    nsnap = bad.shape[1]
+    trusted = (raw['mass'] > 0) & ~bad
+    col = np.arange(nsnap)
+
+    # ---- nearest trusted snapshot before (-1 if none) and after (nsnap if none)
+    prev = np.maximum.accumulate(np.where(trusted, col, -1), axis=1)
+    nxt = np.minimum.accumulate(np.where(trusted, col, nsnap)[:, ::-1], axis=1)[:, ::-1]
+
+    # ---- short gaps: unresolved, trusted on both sides at most max_gap + 1 apart
+    span = nxt - prev - 1
+    in_gap = ((raw['mass'] <= 0) & (raw['aexp'] > 0) & (prev >= 0) & (nxt < nsnap)
+              & (span <= max_gap))
+
+    # ---- flagged snapshots first, then the gaps
+    rows_b, cols_b = np.nonzero(bad)
+    rows_g, cols_g = np.nonzero(in_gap)
+    rows = np.concatenate([rows_b, rows_g])
+    cols = np.concatenate([cols_b, cols_g])
+    gap = np.concatenate([np.zeros(rows_b.size, bool), np.ones(rows_g.size, bool)])
+
+    cb, ca = prev[rows, cols], nxt[rows, cols]
+    interior = (cb >= 0) & (ca < nsnap)
+    cb, ca = np.maximum(cb, 0), np.minimum(ca, nsnap - 1)
+
+    # ---- interpolation weight in aexp (0 where not interior)
+    a = raw['aexp']
+    with np.errstate(divide='ignore', invalid='ignore'):
+        w = np.where(interior, (a[rows, cols] - a[rows, cb]) / (a[rows, ca] - a[rows, cb]), 0.0)
+
+    # ---- log-linear interpolation of each field
+    fills = {}
+    for f in fields:
+        y0, y1 = raw[f][rows, cb], raw[f][rows, ca]
+        ok = interior & (y0 > 0) & (y1 > 0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            yi = 10**((1 - w) * np.log10(y0) + w * np.log10(y1))
+        fills[f] = np.where(ok, yi, 0.0)
+
+    # ---- pop from the trusted snapshot before, 0 at the end of a lost track
+    if 'pop' in raw:
+        fills['pop'] = np.where(interior, raw['pop'][rows, cb], 0.0)
+    return rows, cols, interior, gap, fills
 
 
 def resolve_fields(fields):
@@ -437,12 +636,12 @@ class Track:
     post-processing methods record a recipe and rebuild the public fields
     from that copy, always in this order:
 
-        smoothing -> running peaks -> log-normal scatter -> above_thresh
+        despike -> smoothing -> running peaks -> log-normal scatter -> above_thresh
 
     So a method replaces its earlier call instead of adding to it, smoothing
-    mass, m200c or vmax rebuilds the matching *_peak field, and above_thresh
-    is flagged again whenever an input changes. Public arrays are read-only;
-    use .copy() to modify one.
+    mass, m200c or vmax rebuilds the matching *_peak field, despiking
+    rebuilds every *_peak field, and above_thresh is flagged again whenever
+    an input changes. Public arrays are read-only; use .copy() to modify one.
 
     Build with mk_track (or Track.build), and save and load with save and
     Track.load.
@@ -467,6 +666,9 @@ class Track:
         a call to it)
     above_thresh : ndarray of int8, shape (ngal, nsnap)
         Added by flag_above_thresh
+    despiked : ndarray of bool, shape (ngal, nsnap), or None
+        Snapshots modified by apply_despike: flagged spikes and dips, and
+        filled gaps (None without despiking)
     """
 
     def __init__(self, raw, fields, meta, verbose=False):
@@ -663,6 +865,14 @@ class Track:
     def __repr__(self):
         lines = [f"Track(ngal={self.ngal}, nsnap={self.nsnap}, l_box={self.l_box:.1f} Mpc/h)",
                  f"  fields: {', '.join(self.fields)}"]
+        if self._despike is not None:
+            _, _, interior, gap, _ = self._despike_fill
+            n_flag = int((~gap).sum())
+            n_int = int((interior & ~gap).sum())
+            d = self._despike
+            lines.append(f"  despike: factor {d['factor']}, nside {d['nside']}, n_min {d['n_min']}, "
+                         f"max_gap {d['max_gap']}: {n_flag} spikes/dips ({n_int} interpolated, "
+                         f"{n_flag - n_int} unresolved), {int(gap.sum())} gap snapshots filled")
         if self._smooth:
             lines.append("  smoothing: " + ", ".join(f"{f} (window {w})"
                                                     for f, w in self._smooth.items()))
@@ -676,10 +886,75 @@ class Track:
 
     # ------------------------------------------------------- post-processing
     def reset(self):
-        """Remove all smoothing, scatter and above_thresh."""
+        """Remove all despiking, smoothing, scatter and above_thresh."""
+        self._despike = None
+        self._despike_fill = None
+        self.despiked = None
         self._smooth = {}
         self._scatter = {}
         self._thresh = None
+        self._rebuild()
+
+    def apply_despike(self, factor=4.0, nside=5, min_side=2, max_iter=5, n_min=None,
+                      max_gap=3):
+        """
+        Replace short spikes, dips and gaps in the clump fields.
+
+        Opt-in. Flags snapshots with despike_mask on the raw mass, then at
+        each one sets every clump field the Track holds (CLUMP_FIELDS) by
+        log-linear interpolation in aexp between the nearest trusted resolved
+        snapshots, pop to its value at the trusted snapshot before, and
+        peak_id to 0. Flags at the end of a lost track, with no trusted
+        snapshot after, are set unresolved instead (clump fields, pop and
+        peak_id 0). Gaps of up to max_gap unresolved snapshots between two
+        trusted ones are interpolated the same way (tracking_id stays 0
+        there). Every running peak is rebuilt, then smoothing, scatter and
+        above_thresh are applied on top. Sets track.despiked, every snapshot
+        modified. The mask and fill values are computed here, once.
+
+        Parameters
+        ----------
+        factor : float or None
+            Jump factor of a spike or dip (default: 4). None removes the
+            despiking.
+        nside, min_side, max_iter : int
+            See despike_mask
+        n_min : float or None
+            Skip excursions where the point and the medians it is compared
+            with are all below n_min particles (default: None, no floor)
+        max_gap : int
+            Longest gap filled, in snapshots (default: 3; 0 fills no gaps)
+        """
+        # ---- remove
+        if factor is None:
+            self._despike = None
+            self._despike_fill = None
+            self.despiked = None
+            self._rebuild()
+            return
+        if factor <= 1:
+            raise ValueError(f"factor must be > 1, got {factor}")
+        if max_gap < 0:
+            raise ValueError(f"max_gap must be >= 0, got {max_gap}")
+
+        # ---- flag on the raw mass, then the values to put at the flags and gaps
+        m_min = 0.0 if n_min is None else float(n_min) / self.npart
+        bad = despike_mask(self._raw['mass'], float(factor), int(nside), int(min_side),
+                           int(max_iter), m_min)
+        fields = [f for f in CLUMP_FIELDS if f in self._raw]
+        rows, cols, interior, gap, fills = despike_fill(self._raw, bad, fields, int(max_gap))
+
+        self._despike = dict(factor=float(factor), nside=int(nside), min_side=int(min_side),
+                             max_iter=int(max_iter),
+                             n_min=None if n_min is None else float(n_min),
+                             max_gap=int(max_gap))
+        self._despike_fill = (rows, cols, interior, gap, fills)
+
+        # ---- every modified snapshot: flags and filled gaps
+        modified = np.zeros(bad.shape, dtype=bool)
+        modified[rows, cols] = True
+        modified.flags.writeable = False
+        self.despiked = modified
         self._rebuild()
 
     def apply_smoothing(self, fields_to_smooth, smooth_windowsize):
@@ -818,11 +1093,22 @@ class Track:
         """Rebuild the public fields from the raw copy and the recipe."""
         cur = dict(self._raw)
 
-        for f, window in self._smooth.items():
-            cur[f] = smooth_resolved(self._raw[f], window)
+        # Despiking: put the stored fill values into copies (raw is read-only)
+        if self._despike is not None:
+            rows, cols, _, _, fills = self._despike_fill
+            for f, vals in fills.items():
+                cur[f] = cur[f].copy()
+                cur[f][rows, cols] = vals
+            if 'peak_id' in cur:
+                cur['peak_id'] = cur['peak_id'].copy()
+                cur['peak_id'][rows, cols] = 0
 
+        for f, window in self._smooth.items():
+            cur[f] = smooth_resolved(cur[f], window)
+
+        # Running peaks of the despiked and/or smoothed fields
         for f, src in DERIVED_FIELDS.items():
-            if f in self._raw and src in self._smooth:
+            if f in self._raw and (src in self._smooth or self._despike is not None):
                 cur[f] = running_peak(cur[src], cur['m200c'], cur['aexp'], self.peak_window)
 
         for f, (sigma, seed) in self._scatter.items():
@@ -900,6 +1186,7 @@ class Track:
             smooth=self._smooth,
             scatter={f: list(v) for f, v in self._scatter.items()},
             thresh_field=None if self._thresh is None else self._thresh['field'],
+            despike=self._despike,
         )
         arrays = {f'raw/{f}': arr for f, arr in self._raw.items()}
         arrays['header'] = np.array(json.dumps(header, default=str))
@@ -913,8 +1200,8 @@ class Track:
     @classmethod
     def load(cls, save_path, verbose=False):
         """
-        Load a Track written by save, with its smoothing, scatter and
-        above_thresh applied again.
+        Load a Track written by save, with its despiking, smoothing, scatter
+        and above_thresh applied again.
 
         Parameters
         ----------
@@ -940,7 +1227,14 @@ class Track:
         track._smooth = {f: int(w) for f, w in header['smooth'].items()}
         track._scatter = {f: (float(s), int(seed)) for f, (s, seed) in header['scatter'].items()}
         track._thresh = thresh
-        track._rebuild()
+
+        # Despiking recomputes its mask and rebuilds; files saved before it
+        # existed have no 'despike' key
+        despike = header.get('despike')
+        if despike is not None:
+            track.apply_despike(**despike)
+        else:
+            track._rebuild()
         return track
 
 
