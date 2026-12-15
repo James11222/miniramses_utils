@@ -54,14 +54,15 @@ class HaloCat:
         self.dsad = np.empty(shape=(0))
         self.dave = np.empty(shape=(0))
 
-        # HALO PROFILE RECONSTRUCTION - EXCLUSIVE (no substructure)
+        # HALO PROFILE RECONSTRUCTION - EXCLUSIVE (no substructure): the central's catalogue values,
+        # or with fuzz=True the central's own NFW plus the fuzz through halo_mass_def
         self.vmax_excl = np.empty(shape=(0))
         self.rmax_excl = np.empty(shape=(0))
         self.c200c_excl = np.empty(shape=(0))
         self.r200c_excl = np.empty(shape=(0))
         self.m200c_excl = np.empty(shape=(0))
 
-        # HALO PROFILE RECONSTRUCTION - INCLUSIVE (with substructure)
+        # HALO PROFILE RECONSTRUCTION - INCLUSIVE (with substructure, plus the fuzz with fuzz=True)
         self.vmax_incl = np.empty(shape=(0))
         self.rmax_incl = np.empty(shape=(0))
         self.c200c_incl = np.empty(shape=(0))
@@ -312,21 +313,24 @@ def _assign_subhalos(cat):
     return central, root, members
 
 
-def _construct_inclusive_mass_profile(cat, rows, point, rt, halo_rad, boxlen, m_fuzz=0.0):
+def _construct_inclusive_mass_profile(cat, rows, point, rt, halo_rad, boxlen, m_fuzz=0.0, r_core=0.3):
     """
-    Binned inclusive mass profile M(<r) around the central of one halo, on the grid of halo_mass_def.
+    Binned mass profile M(<r) around the central of one halo, on the grid of halo_mass_def.
 
-    Every clump of the halo is a point mass or an NFW cut at r_t, so each carries its bound mass.
-    The central's NFW is concentric; every other clump is shifted to the central. The fuzz (the
-    unbound mass of the patch) is a uniform sphere of radius halo_rad around the central, so
-    M_fuzz(<r) = m_fuzz min(1, r / halo_rad)^3 and its density is saddle_threshold m_fuzz / mpatch.
+    Every clump in `rows` is a point mass or an NFW cut at r_t, so each carries its bound mass.
+    The central's NFW is concentric; every other clump is shifted to the central. All the clumps
+    of the halo give the inclusive profile; the central alone (rows = [central]) the exclusive one.
+    The fuzz (the unbound mass of the patch) is a cored isothermal sphere around the central,
+    rho_fuzz ~ 1 / (1 + (r / r_c)^2) with r_c = r_core halo_rad, cut at halo_rad, so
+    M_fuzz(<r) = m_fuzz g(min(r, halo_rad) / r_c) / g(halo_rad / r_c), g(x) = x - arctan(x).
 
     Parameters
     ----------
     cat : ClumpCat
         Clump catalogue from ramses.rd_clump.
     rows : np.ndarray
-        Catalogue rows of the clumps of the halo, central first.
+        Catalogue rows of the clumps of the profile, central first: all the clumps of the halo for
+        the inclusive profile, the central alone for the exclusive one.
     point : np.ndarray
         True for the clumps that are point masses (one value per catalogue row).
     rt : np.ndarray
@@ -337,8 +341,10 @@ def _construct_inclusive_mass_profile(cat, rows, point, rt, halo_rad, boxlen, m_
     boxlen : float
         Box size, for periodic distances.
     m_fuzz : float, optional
-        Unbound mass of the halo patch, spread uniformly inside halo_rad (code units).
+        Unbound mass of the halo patch, all of it inside halo_rad (code units).
         Default 0: bound mass only.
+    r_core : float, optional
+        Core radius of the fuzz in units of halo_rad (default 0.3).
 
     Returns
     -------
@@ -379,8 +385,11 @@ def _construct_inclusive_mass_profile(cat, rows, point, rt, halo_rad, boxlen, m_
         frac = np.clip((r[:, None]**2 - (dk - s)**2) / (4.0 * dk * s), 0.0, 1.0)
         mbin += frac @ dm
 
-    # fuzz: uniform sphere of radius halo_rad, all of it inside the grid (which ends at 2 halo_rad)
-    mbin += m_fuzz * np.minimum(r / halo_rad, 1.0)**3
+    # fuzz: cored isothermal sphere, rho ~ 1 / (1 + x^2), x = r / r_c, cut at halo_rad. Its enclosed
+    # mass grows as x - arctan(x) (uniform, ~ x^3 / 3, inside r_c); normalised to m_fuzz at halo_rad
+    x = np.minimum(r, halo_rad) / (r_core * halo_rad)
+    x_out = 1.0 / r_core
+    mbin += m_fuzz * (x - np.arctan(x)) / (x_out - np.arctan(x_out))
     return mbin
 
 
@@ -397,10 +406,15 @@ def rd_halo(nout,**kwargs):
     where it encloses the clump's bound mass, or a point mass if the clump has fewer than
     N_POINT particles or an unusable r200c, c200c. It is binned like PHEW, out to twice the
     root's tidal radius (the PHEW radius of the whole patch), and goes through halo_mass_def.
-    With fuzz=True (default) the unbound mass of the patch, mpatch - mass_incl clipped at 0, is
-    added as a uniform sphere of radius the root's tidal radius. Against the particles of the
-    patch (L205, L500 at z = 0) this leaves M200c -1 to -4% and c200c +1.5 to +3% (bound mass
-    alone: -3 to -9% and +5 to +11%). Every halo then needs a profile, those without subhalos too.
+    With fuzz=False (default) the exclusive values are the central's catalogue values.
+    With fuzz=True the unbound mass of the patch, mpatch - mass_incl clipped at 0, is added as a
+    cored isothermal sphere around the central, rho ~ 1 / (1 + (r / r_c)^2) with r_c = r_core
+    times the root's tidal radius, cut at that radius. It goes into the inclusive profile and into
+    an exclusive one (the central's own NFW plus the same fuzz, on the same grid), and both go
+    through halo_mass_def. Every halo then needs a profile, those without subhalos too (their
+    exclusive and inclusive values are equal). Against all the particles of the patch, for centrals
+    with N200 >= 500 at z = 0 in the four boxes (r_core = 0.3), the inclusive M200c is off by a
+    median of +0.1 to +1.3% and c200c by 0 to -2% (16-84% in c: -6/+2% in L75 to -11/+5% in L1000).
 
     Args:
         nout: output file number
@@ -411,11 +425,12 @@ def rd_halo(nout,**kwargs):
             radius: radius of the region to read (default: None)
             path: path to the output directory (default: "./")
             silent: whether to suppress output (default: False)
-            fuzz: whether to add the unbound patch mass to the inclusive profile (default: True)
+            fuzz: whether to add the unbound patch mass to the inclusive and exclusive profiles (default: False)
+            r_core: core radius of the fuzz, in units of the root's tidal radius (default: 0.3)
 
     Returns:
-        A RAMSES halo catalog with all halo properties. The inclusive values are NaN
-        when the central is a point mass.
+        A RAMSES halo catalog with all halo properties. The inclusive values (and with
+        fuzz=True the exclusive ones too) are NaN when the central is a point mass.
 
     Authors: James Sunseri (Princeton University)
     """
@@ -425,6 +440,7 @@ def rd_halo(nout,**kwargs):
     path = kwargs.get("path","./")
     silent = kwargs.get("silent",False)
     fuzz = kwargs.get("fuzz",False)
+    r_core = kwargs.get("r_core",0.3)
 
     info = ram.rd_info(nout,path=path,backup=backup)
     boxlen = info.boxlen
@@ -474,6 +490,7 @@ def rd_halo(nout,**kwargs):
     halo.dsad = cat.dsad[root]
     halo.dave = cat.dave[root]
 
+    # exclusive: the central's catalogue values (replaced below by central + fuzz when fuzz=True)
     halo.vmax_excl = cat.vmax[central]
     halo.rmax_excl = cat.rmax[central]
     halo.c200c_excl = cat.c200c[central]
@@ -509,7 +526,8 @@ def rd_halo(nout,**kwargs):
     mbin = np.empty((todo.size, NBIN))
     for j, i in enumerate(todo):
         m_fuzz = halo.mfuzz[i] if fuzz else 0.0
-        mbin[j] = _construct_inclusive_mass_profile(cat, members[i], point, rt, halo_rad[j], boxlen, m_fuzz)
+        mbin[j] = _construct_inclusive_mass_profile(cat, members[i], point, rt, halo_rad[j], boxlen, m_fuzz,
+                                                    r_core=r_core)
 
     # SO properties of all the profiles at once
     r200c, m200c, c200c, rmax, vmax = halo_mass_def(mbin, halo_rad, info.G, d200c)
@@ -518,6 +536,34 @@ def rd_halo(nout,**kwargs):
     halo.c200c_incl[todo] = c200c
     halo.r200c_incl[todo] = r200c
     halo.m200c_incl[todo] = m200c
+
+    # - - - - - - - -
+    # exclusive profile with fuzz: the central's own NFW plus the fuzz, on the same grid
+    # - - - - - - - -
+    # without fuzz, *_excl stay the catalogue values set above. With fuzz, a halo without subhalos
+    # has the same profile both ways, so start from the inclusive values (NaN for point-mass centrals)
+    if fuzz:
+        halo.vmax_excl = halo.vmax_incl.copy()
+        halo.rmax_excl = halo.rmax_incl.copy()
+        halo.c200c_excl = halo.c200c_incl.copy()
+        halo.r200c_excl = halo.r200c_incl.copy()
+        halo.m200c_excl = halo.m200c_incl.copy()
+
+        # halos with subhalos: profile of the central alone (rows = [central]) plus the same fuzz
+        sub = np.flatnonzero(halo.nsub[todo] > 0)      # positions in todo
+        mbin_excl = np.empty((sub.size, NBIN))
+        for j, k in enumerate(sub):
+            i = todo[k]
+            mbin_excl[j] = _construct_inclusive_mass_profile(cat, members[i][:1], point, rt, halo_rad[k],
+                                                             boxlen, halo.mfuzz[i], r_core=r_core)
+
+        # SO properties of all the profiles at once
+        r200c, m200c, c200c, rmax, vmax = halo_mass_def(mbin_excl, halo_rad[sub], info.G, d200c)
+        halo.vmax_excl[todo[sub]] = vmax
+        halo.rmax_excl[todo[sub]] = rmax
+        halo.c200c_excl[todo[sub]] = c200c
+        halo.r200c_excl[todo[sub]] = r200c
+        halo.m200c_excl[todo[sub]] = m200c
 
     # Filtering halos
     if ( not (center is None)  and not (radius is None) ):
